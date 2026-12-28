@@ -105,7 +105,7 @@ Pass known factors directly with `--known` (comma-separated or repeated), or poi
 | `--curves <N>` | Number of curves to run (default `1`) |
 | `--rng-seed <N>` | Deterministic SplitMix64 seed (`0` = sequential `1, 2, ...`) |
 | `--e1` | Use $E_1$ ($d = 49/81$) alone (`--curves 1`) or as Curve #1 ahead of `E_{16,Mers}` |
-| `--workers <N>` | Concurrent Stage-1 SIMD batch workers (`0` = physical cores) |
+| `--stage1-workers <N>` | Concurrent Stage-1 SIMD batch workers (`0` = physical cores) |
 | `--stage2-workers <N>` | Concurrent Stage-2 curves (default `1`) |
 | `--stage2-threads <N>` | Threads per Stage-2 EDS-BGS worker (`0` = physical cores / `stage2-workers`) |
 | `--memory-mib <N>` | Stage-2 RAM budget in MiB (default `4096`, `0` = unlimited) |
