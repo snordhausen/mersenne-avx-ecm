@@ -89,8 +89,8 @@ struct RawCli {
     stage1_only: bool,
 
     /// Number of concurrent Stage-1 SIMD batch workers (0 = physical cores)
-    #[arg(long = "workers", default_value_t = 0)]
-    workers: usize,
+    #[arg(long = "stage1-workers", default_value_t = 0)]
+    stage1_workers: usize,
 
     /// Number of concurrent Stage-2 curves (default 1)
     #[arg(long = "stage2-workers", default_value_t = 1)]
@@ -402,7 +402,7 @@ fn main() -> Result<()> {
     };
 
     let phys = physical_cores().max(1);
-    let workers = if raw.workers == 0 { phys } else { raw.workers };
+    let workers = if raw.stage1_workers == 0 { phys } else { raw.stage1_workers };
     let s2_workers = raw.stage2_workers.max(1);
     let s2_threads = if raw.stage2_threads == 0 {
         (phys / s2_workers).max(1)
