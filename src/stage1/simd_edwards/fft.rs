@@ -918,5 +918,3 @@ unsafe fn forward<S: Simd, const ODD_M: usize>(
 ) {
     unsafe { forward_inline::<S, ODD_M>(simd, plan, input, spectrum) };
 }
-
-/// Forward FFT + fold into flat spectrum slice `prepared` (`[dc, mid, s0, d0, s1, d1, ...]`).

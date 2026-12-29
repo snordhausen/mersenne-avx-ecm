@@ -1,3 +1,4 @@
+/// Forward FFT + fold into flat spectrum slice `prepared` (`[dc, mid, s0, d0, s1, d1, ...]`).
 #[inline(never)]
 #[simd]
 unsafe fn prepare_into<S: Simd, const ODD_M: usize>(
