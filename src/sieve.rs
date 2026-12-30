@@ -1,5 +1,6 @@
 use crate::stage2::eds_bgs::flint_ffi::{flint_mul_integers, with_flint_threads};
 use fearless_simd::{Level, Simd, SimdBase, dispatch};
+use fearless_simd_macros::simd;
 use rug::Integer;
 use std::sync::LazyLock;
 
@@ -61,7 +62,7 @@ fn build_cyclic_pattern(period: usize, primes: &[usize], wrap_tail: usize) -> Ve
 /// Fuses `{7,11,13,17}` cyclic fill + 4 layered `{19..47}` Wheel-30 pattern tables directly
 /// across `seg[..seg_bytes]` via `fearless_simd` multi-CPU vector bitwise AND (`u8s`),
 /// eliminating all scalar crossing loops for the 11 smallest wheel-30 primes!
-#[inline]
+#[simd]
 #[allow(clippy::too_many_arguments)]
 fn simd_presieve_fill<S: Simd>(
     simd: S,

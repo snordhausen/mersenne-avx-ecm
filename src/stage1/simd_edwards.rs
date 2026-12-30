@@ -177,7 +177,7 @@ fn balanced_cyclic_bound(p: usize, n: usize) -> u128 {
 #[inline]
 fn simd_max_bits_per_word(n: usize, safety_margin: f32) -> f64 {
     let margin = f64::from(safety_margin.max(0.0));
-    (22.55 - 0.30 * (n as f64).log2() - margin).clamp(13.5, 20.0)
+    (22.55 - 0.30 * (n as f64).log2() - margin).clamp(13.5, 20.75)
 }
 
 #[inline]
@@ -186,7 +186,7 @@ fn shape_eligible(p: usize, n: usize, safety_margin: f32) -> bool {
         return false;
     }
     let max_w = p.div_ceil(n);
-    if max_w > 20 {
+    if max_w > 21 {
         return false;
     }
     let bpw = (p as f64) / (n as f64);
@@ -472,17 +472,19 @@ struct DwtPlan<S: Simd> {
     inv_bases: [S::f64s; 2],
     neg_bases: [S::f64s; 2],
     weights_col: Vec<(f64, f64)>,
-    /// Pre-scaled byte offsets `idx * size_of::<ComplexV<S>>()` for PFA column gather/scatter.
+    /// Pre-scaled byte offsets `idx * size_of::<ComplexV<S>>()` for 2-pass `ODD_M == 5` scatter on <=4-lane ISAs.
     col_input_off: Vec<u32>,
     /// Packed 64-byte-aligned radix-3 column taps (`offs + weights` in 1 cache line per column).
     col_taps3: Vec<ColTap3>,
     /// Packed 64-byte-aligned radix-5 column taps (`offs + weights` sequentially per column).
     col_taps5: Vec<ColTap5>,
+    /// Precomputed `(col, q)` for single-pass fused 5-band inverse normalization (`ODD_M == 5`, 8-lane ISAs).
+    inv_col5: Vec<(u32, u8)>,
     norm_scales: Vec<f64>,
     norm_scales_x2: Vec<f64>,
     /// Interleaved `(inv_base, neg_base)` pairs matching `norm_scales` order (eliminates `movzbl` + indexed base loads).
     norm_inv_neg: Vec<(f64, f64)>,
-    bnd_wide_off: [(u8, u8); 4],
+    bnd_wide_off: [(u8, u8); 5],
     mid_idx: usize,
     /// Power-of-2 (8B) pre-scaled byte-offset pairs `(lo_off, hi_off)` for spectral folding.
     bin_offs: Vec<[u32; 2]>,
@@ -591,14 +593,40 @@ impl<S: Simd> DwtPlan<S> {
             }
         }
 
-        let pairs_per_band = half / 4;
+        let fused_r5 = S::f64s::LEN >= 8;
+        let mut inv_col5 = if odd_m == 5 && fused_r5 {
+            Vec::with_capacity(pow2_m)
+        } else {
+            Vec::new()
+        };
+        if odd_m == 5 && fused_r5 {
+            let inv5 = (1..pow2_m).find(|&k| (5 * k) % pow2_m == 1).unwrap();
+            for pair in 0..pow2_m {
+                let col = (pair * inv5) % pow2_m;
+                let q = ((5 * col) / pow2_m) as u8;
+                inv_col5.push((col as u32, q));
+            }
+        }
+        if odd_m != 5 || fused_r5 {
+            col_input_off.clear();
+            col_input_off.shrink_to_fit();
+        }
+
+        let nbands = if odd_m == 3 {
+            3
+        } else if odd_m == 5 && fused_r5 {
+            5
+        } else {
+            4
+        };
+        let pairs_per_band = half / nbands;
         let inv_b_scalar = [1.0 / b0, 1.0 / b1];
         let neg_b_scalar = [-b0, -b1];
         let mut norm_scales = Vec::with_capacity(n);
         let mut norm_scales_x2 = Vec::with_capacity(n);
         let mut norm_inv_neg = Vec::with_capacity(n);
         for pair in 0..pairs_per_band {
-            for band in 0..4 {
+            for band in 0..nbands {
                 let i = pairs_per_band * band + pair;
                 norm_scales.push(scales[2 * i]);
                 norm_scales.push(scales[2 * i + 1]);
@@ -610,10 +638,11 @@ impl<S: Simd> DwtPlan<S> {
                 norm_inv_neg.push((inv_b_scalar[f1], neg_b_scalar[f1]));
             }
         }
-        let bnd_wide_off = std::array::from_fn(|band| {
+        let mut bnd_wide_off = [(0_u8, 0_u8); 5];
+        for (band, slot) in bnd_wide_off.iter_mut().enumerate().take(nbands) {
             let i = ((band + 1) * pairs_per_band) % half;
-            (widths_flag[2 * i] * vec_bytes, widths_flag[2 * i + 1] * vec_bytes)
-        });
+            *slot = (widths_flag[2 * i] * vec_bytes, widths_flag[2 * i + 1] * vec_bytes);
+        }
 
         let mid_idx = frequency_slot(half / 2, odd_m, pow2_m);
         let pair_count = half / 2 - 1;
@@ -667,6 +696,7 @@ impl<S: Simd> DwtPlan<S> {
             col_input_off,
             col_taps3,
             col_taps5,
+            inv_col5,
             norm_scales,
             norm_scales_x2,
             norm_inv_neg,
@@ -1026,22 +1056,28 @@ fn radix4_neg3<S: Simd, const INVERSE: bool>(
 }
 
 #[inline(always)]
-fn radix5<S: Simd, const INVERSE: bool>(simd: S, x: [ComplexV<S>; 5]) -> [ComplexV<S>; 5] {
-    let t1 = x[1].add(x[4]);
-    let t2 = x[2].add(x[3]);
-    let t3 = x[1].sub(x[4]);
-    let t4 = x[2].sub(x[3]);
+#[allow(clippy::too_many_arguments)]
+fn radix5<S: Simd, const INVERSE: bool>(
+    x0: ComplexV<S>,
+    x1: ComplexV<S>,
+    x2: ComplexV<S>,
+    x3: ComplexV<S>,
+    x4: ComplexV<S>,
+    c1: S::f64s,
+    c2: S::f64s,
+    s1: S::f64s,
+    s2: S::f64s,
+) -> [ComplexV<S>; 5] {
+    let t1 = x1.add(x4);
+    let t2 = x2.add(x3);
+    let t3 = x1.sub(x4);
+    let t4 = x2.sub(x3);
     let t5 = t1.add(t2);
-    let y0 = x[0].add(t5);
-
-    let c1 = S::f64s::splat(simd, R5_C1);
-    let c2 = S::f64s::splat(simd, R5_C2);
-    let s1 = S::f64s::splat(simd, R5_S1);
-    let s2 = S::f64s::splat(simd, R5_S2);
+    let y0 = x0.add(t5);
 
     let m1 = ComplexV::<S> {
-        re: t5.re.mul_add(c1, x[0].re),
-        im: t5.im.mul_add(c1, x[0].im),
+        re: t5.re.mul_add(c1, x0.re),
+        im: t5.im.mul_add(c1, x0.im),
     };
     let m2 = t1.sub(t2).scale(c2);
     let r1 = m1.add(m2);
@@ -1242,9 +1278,6 @@ struct ForceAlign64(u8);
 #[inline(never)]
 #[simd]
 fn fft16<S: Simd, const INVERSE: bool>(simd: S, row: &mut [ComplexV<S>; 16]) {
-    // 1-byte 64B-aligned stack anchor forces LLVM to emit `and $-64, %rsp` in the prologue,
-    // guaranteeing every register-allocator spill in this function is 32B/64B-aligned (zero
-    // Zen 3 STLF / cache-line-split penalties) without forcing `tmp` out of SSA registers.
     let align_anchor = ForceAlign64(0);
     std::hint::black_box(&align_anchor);
     let mut tmp = [ComplexV::zero(simd); 16];
@@ -1452,8 +1485,21 @@ fn radix4_stage_inline<S: Simd, const INVERSE: bool>(
     let q = stage_tw.len();
     debug_assert_eq!(row.len(), 4 * q);
     unsafe {
+        // j = 0: twiddles are all (1.0, 0.0).
+        {
+            let [y0, y1, y2, y3] = radix4::<S, INVERSE>(
+                *row.get_unchecked(0),
+                *row.get_unchecked(q),
+                *row.get_unchecked(2 * q),
+                *row.get_unchecked(3 * q),
+            );
+            *row.get_unchecked_mut(0) = y0;
+            *row.get_unchecked_mut(q) = y1;
+            *row.get_unchecked_mut(2 * q) = y2;
+            *row.get_unchecked_mut(3 * q) = y3;
+        }
         if INVERSE {
-            for j in 0..q {
+            for j in 1..q {
                 let tw = *stage_tw.get_unchecked(j);
                 let a0 = *row.get_unchecked(j);
                 let a1 = row.get_unchecked(j + q).mul_tw::<true>(simd, tw[0]);
@@ -1466,7 +1512,7 @@ fn radix4_stage_inline<S: Simd, const INVERSE: bool>(
                 *row.get_unchecked_mut(j + 3 * q) = y3;
             }
         } else {
-            for j in 0..q {
+            for j in 1..q {
                 let tw = *stage_tw.get_unchecked(j);
                 let [y0, y1, y2, y3] = radix4::<S, false>(
                     *row.get_unchecked(j),
@@ -1492,49 +1538,52 @@ fn fft_pow2_rec<S: Simd, const INVERSE: bool>(
     plan: &DwtPlan<S>,
 ) {
     let len = row.len();
-    match len {
-        4 => fft4::<S, INVERSE>(row),
-        8 => fft8::<S, INVERSE>(simd, row),
-        16 => {
-            let row16 = unsafe { &mut *(row.as_mut_ptr() as *mut [ComplexV<S>; 16]) };
-            fft16::<S, INVERSE>(simd, row16);
-        }
-        32 => fft32::<S, INVERSE>(simd, row, &plan.tw_r4_32),
-        64 => {
-            let tw = &plan.tw_r4_stages[stage_idx];
-            if !INVERSE {
-                radix4_stage_inline::<S, false>(simd, row, tw);
+    let ptr = row.as_mut_ptr();
+    unsafe {
+        match len {
+            4 => fft4::<S, INVERSE>(row),
+            8 => fft8::<S, INVERSE>(simd, row),
+            16 => fft16::<S, INVERSE>(simd, &mut *(ptr as *mut [ComplexV<S>; 16])),
+            32 => fft32::<S, INVERSE>(simd, row, &plan.tw_r4_32),
+            64 => {
+                let tw = plan.tw_r4_stages.get_unchecked(stage_idx);
+                if !INVERSE {
+                    radix4_stage_inline::<S, false>(simd, row, tw);
+                }
+                fft16::<S, INVERSE>(simd, &mut *(ptr as *mut [ComplexV<S>; 16]));
+                fft16::<S, INVERSE>(simd, &mut *(ptr.add(16) as *mut [ComplexV<S>; 16]));
+                fft16::<S, INVERSE>(simd, &mut *(ptr.add(32) as *mut [ComplexV<S>; 16]));
+                fft16::<S, INVERSE>(simd, &mut *(ptr.add(48) as *mut [ComplexV<S>; 16]));
+                if INVERSE {
+                    radix4_stage_inline::<S, true>(simd, row, tw);
+                }
             }
-            for sub in row.as_chunks_mut::<16>().0 {
-                fft16::<S, INVERSE>(simd, sub);
+            128 => {
+                let tw = plan.tw_r4_stages.get_unchecked(stage_idx);
+                if !INVERSE {
+                    radix4_stage_inline::<S, false>(simd, row, tw);
+                }
+                fft32::<S, INVERSE>(simd, std::slice::from_raw_parts_mut(ptr, 32), &plan.tw_r4_32);
+                fft32::<S, INVERSE>(simd, std::slice::from_raw_parts_mut(ptr.add(32), 32), &plan.tw_r4_32);
+                fft32::<S, INVERSE>(simd, std::slice::from_raw_parts_mut(ptr.add(64), 32), &plan.tw_r4_32);
+                fft32::<S, INVERSE>(simd, std::slice::from_raw_parts_mut(ptr.add(96), 32), &plan.tw_r4_32);
+                if INVERSE {
+                    radix4_stage_inline::<S, true>(simd, row, tw);
+                }
             }
-            if INVERSE {
-                radix4_stage_inline::<S, true>(simd, row, tw);
-            }
-        }
-        128 => {
-            let tw = &plan.tw_r4_stages[stage_idx];
-            if !INVERSE {
-                radix4_stage_inline::<S, false>(simd, row, tw);
-            }
-            for sub in row.as_chunks_mut::<32>().0 {
-                fft32::<S, INVERSE>(simd, sub, &plan.tw_r4_32);
-            }
-            if INVERSE {
-                radix4_stage_inline::<S, true>(simd, row, tw);
-            }
-        }
-        _ => {
-            let q = len >> 2;
-            let tw = &plan.tw_r4_stages[stage_idx];
-            if !INVERSE {
-                radix4_stage_inline::<S, false>(simd, row, tw);
-            }
-            for sub in row.chunks_exact_mut(q) {
-                fft_pow2_rec::<S, INVERSE>(simd, sub, stage_idx + 1, plan);
-            }
-            if INVERSE {
-                radix4_stage_inline::<S, true>(simd, row, tw);
+            _ => {
+                let q = len >> 2;
+                let tw = plan.tw_r4_stages.get_unchecked(stage_idx);
+                if !INVERSE {
+                    radix4_stage_inline::<S, false>(simd, row, tw);
+                }
+                for k in 0..4 {
+                    let sub = std::slice::from_raw_parts_mut(ptr.add(k * q), q);
+                    fft_pow2_rec::<S, INVERSE>(simd, sub, stage_idx + 1, plan);
+                }
+                if INVERSE {
+                    radix4_stage_inline::<S, true>(simd, row, tw);
+                }
             }
         }
     }
@@ -1555,7 +1604,39 @@ fn weighted_radix4_forward<S: Simd>(
     let q = stage_tw.len();
     debug_assert_eq!(spectrum.len(), 4 * q);
     unsafe {
-        for j in 0..q {
+        // j = 0: twiddles are all (1.0, 0.0).
+        {
+            let d0 = *input.get_unchecked(0);
+            let w0 = *weights.get_unchecked(0);
+            let x0 = ComplexV {
+                re: d0.re * S::f64s::splat(simd, w0.0),
+                im: d0.im * S::f64s::splat(simd, w0.1),
+            };
+            let d1 = *input.get_unchecked(q);
+            let w1 = *weights.get_unchecked(q);
+            let x1 = ComplexV {
+                re: d1.re * S::f64s::splat(simd, w1.0),
+                im: d1.im * S::f64s::splat(simd, w1.1),
+            };
+            let d2 = *input.get_unchecked(2 * q);
+            let w2 = *weights.get_unchecked(2 * q);
+            let x2 = ComplexV {
+                re: d2.re * S::f64s::splat(simd, w2.0),
+                im: d2.im * S::f64s::splat(simd, w2.1),
+            };
+            let d3 = *input.get_unchecked(3 * q);
+            let w3 = *weights.get_unchecked(3 * q);
+            let x3 = ComplexV {
+                re: d3.re * S::f64s::splat(simd, w3.0),
+                im: d3.im * S::f64s::splat(simd, w3.1),
+            };
+            let [y0, y1, y2, y3] = radix4::<S, false>(x0, x1, x2, x3);
+            *spectrum.get_unchecked_mut(0) = y0;
+            *spectrum.get_unchecked_mut(q) = y1;
+            *spectrum.get_unchecked_mut(2 * q) = y2;
+            *spectrum.get_unchecked_mut(3 * q) = y3;
+        }
+        for j in 1..q {
             let tw = *stage_tw.get_unchecked(j);
             let d0 = *input.get_unchecked(j);
             let w0 = *weights.get_unchecked(j);
@@ -1737,6 +1818,10 @@ unsafe fn forward_inline<S: Simd, const ODD_M: usize>(
                 *r2.add(col) = y2;
             }
         } else if ODD_M == 5 {
+            let c1 = S::f64s::splat(simd, R5_C1);
+            let c2 = S::f64s::splat(simd, R5_C2);
+            let s1 = S::f64s::splat(simd, R5_S1);
+            let s2 = S::f64s::splat(simd, R5_S2);
             let taps = plan.col_taps5.as_ptr();
             let r0 = sp;
             let r1 = r0.add(pow2_m);
@@ -1745,38 +1830,72 @@ unsafe fn forward_inline<S: Simd, const ODD_M: usize>(
             let r4 = r3.add(pow2_m);
             for col in 0..pow2_m {
                 let tap = &*taps.add(col);
-                let x: [ComplexV<S>; 5] = std::array::from_fn(|r| {
-                    let d = load_off(in_ptr, tap.offs[r] as usize);
-                    let w = tap.w[r];
-                    ComplexV {
-                        re: d.re * S::f64s::splat(simd, w.0),
-                        im: d.im * S::f64s::splat(simd, w.1),
-                    }
-                });
-                let y = radix5::<S, false>(simd, x);
-                *r0.add(col) = y[0];
-                *r1.add(col) = y[1];
-                *r2.add(col) = y[2];
-                *r3.add(col) = y[3];
-                *r4.add(col) = y[4];
+                let d0 = load_off(in_ptr, tap.offs[0] as usize);
+                let d1 = load_off(in_ptr, tap.offs[1] as usize);
+                let d2 = load_off(in_ptr, tap.offs[2] as usize);
+                let d3 = load_off(in_ptr, tap.offs[3] as usize);
+                let d4 = load_off(in_ptr, tap.offs[4] as usize);
+                let x0 = ComplexV {
+                    re: d0.re * S::f64s::splat(simd, tap.w[0].0),
+                    im: d0.im * S::f64s::splat(simd, tap.w[0].1),
+                };
+                let x1 = ComplexV {
+                    re: d1.re * S::f64s::splat(simd, tap.w[1].0),
+                    im: d1.im * S::f64s::splat(simd, tap.w[1].1),
+                };
+                let x2 = ComplexV {
+                    re: d2.re * S::f64s::splat(simd, tap.w[2].0),
+                    im: d2.im * S::f64s::splat(simd, tap.w[2].1),
+                };
+                let x3 = ComplexV {
+                    re: d3.re * S::f64s::splat(simd, tap.w[3].0),
+                    im: d3.im * S::f64s::splat(simd, tap.w[3].1),
+                };
+                let x4 = ComplexV {
+                    re: d4.re * S::f64s::splat(simd, tap.w[4].0),
+                    im: d4.im * S::f64s::splat(simd, tap.w[4].1),
+                };
+                let [y0, y1, y2, y3, y4] =
+                    radix5::<S, false>(x0, x1, x2, x3, x4, c1, c2, s1, s2);
+                *r0.add(col) = y0;
+                *r1.add(col) = y1;
+                *r2.add(col) = y2;
+                *r3.add(col) = y3;
+                *r4.add(col) = y4;
             }
         } else {
             unreachable!("unsupported ODD_M={ODD_M}");
         }
 
-        if pow2_m == 16 {
-            for r in 0..ODD_M {
-                fft16::<S, false>(simd, &mut *(sp.add(r * 16) as *mut [ComplexV<S>; 16]));
+        match pow2_m {
+            4 => {
+                for r in 0..ODD_M {
+                    let row = std::slice::from_raw_parts_mut(sp.add(r * 4), 4);
+                    fft4::<S, false>(row);
+                }
             }
-        } else if pow2_m == 32 {
-            for r in 0..ODD_M {
-                let row = std::slice::from_raw_parts_mut(sp.add(r * 32), 32);
-                fft32::<S, false>(simd, row, &plan.tw_r4_32);
+            8 => {
+                for r in 0..ODD_M {
+                    let row = std::slice::from_raw_parts_mut(sp.add(r * 8), 8);
+                    fft8::<S, false>(simd, row);
+                }
             }
-        } else {
-            for r in 0..ODD_M {
-                let row = std::slice::from_raw_parts_mut(sp.add(r * pow2_m), pow2_m);
-                fft_pow2_rec::<S, false>(simd, row, 0, plan);
+            16 => {
+                for r in 0..ODD_M {
+                    fft16::<S, false>(simd, &mut *(sp.add(r * 16) as *mut [ComplexV<S>; 16]));
+                }
+            }
+            32 => {
+                for r in 0..ODD_M {
+                    let row = std::slice::from_raw_parts_mut(sp.add(r * 32), 32);
+                    fft32::<S, false>(simd, row, &plan.tw_r4_32);
+                }
+            }
+            _ => {
+                for r in 0..ODD_M {
+                    let row = std::slice::from_raw_parts_mut(sp.add(r * pow2_m), pow2_m);
+                    fft_pow2_rec::<S, false>(simd, row, 0, plan);
+                }
             }
         }
     }
@@ -1831,15 +1950,14 @@ fn repair_bands_slow<S: Simd>(
     simd: S,
     plan: &DwtPlan<S>,
     buf: &mut [ComplexV<S>],
-    r0: S::f64s,
-    r1: S::f64s,
-    r2: S::f64s,
-    r3: S::f64s,
+    carries: &[S::f64s],
 ) -> Result<(), f64> {
     let half = plan.shape.half;
-    let pairs = half / 4;
+    let nbands = carries.len();
+    let pairs = half / nbands;
     let zero = S::f64s::splat(simd, 0.0);
-    for (band, mut carry) in [r0, r1, r2, r3].into_iter().enumerate() {
+    for (band, &init_carry) in carries.iter().enumerate() {
+        let mut carry = init_carry;
         let mut i = ((band + 1) * pairs + 1) % half;
         for _ in 0..=half {
             if carry.simd_eq(zero).all_true() {
@@ -1890,11 +2008,15 @@ fn extract_roundoff_error<S: Simd>(_simd: S, err_vec: S::f64s, carry_sum: S::f64
     peak
 }
 
-/// Single L1i-compact 4-band parallel inverse-DWT scaling, roundoff check, and carry propagation
+/// Single L1i-compact parallel inverse-DWT scaling, roundoff check, and carry propagation
 /// (shared for both `scales` and `scales_x2` to halve Op-Cache footprint).
 ///
-/// - For `ODD_M == 1` and `pow2_m >= 32`, fuses the top-level inverse radix-4 pass directly with
+/// - For `ODD_M == 1` (`pow2_m >= 32`): fuses the top-level inverse radix-4 pass directly with
 ///   the 4-band scale + round + carry loop so `[y0, y1, y2, y3]` never round-trip through `sp`.
+/// - For `ODD_M == 3`: fuses the inverse radix-3 PFA pass directly with 3 linear carry bands
+///   of length `pow2_m` (zero intermediate scatter-write or re-read of `out_ptr`, sequential loads & stores).
+/// - For `ODD_M == 5`: fuses the inverse radix-5 PFA pass directly with 5 linear carry bands
+///   of length `pow2_m` (zero closures, hoisted Winograd constants, zero intermediate `out_ptr` round-trip).
 /// - `CHECK_ERR == true` measures exact `max(|x - round(x)|)` and enforces `< 0.25`;
 ///   `CHECK_ERR == false` skips the per-element error delta while keeping finite/NaN and carry guards.
 #[inline(never)]
@@ -1909,7 +2031,15 @@ unsafe fn inverse_and_normalize<S: Simd, const ODD_M: usize, const CHECK_ERR: bo
 ) -> Result<(), f64> {
     let pow2_m = plan.shape.pow2_m;
     let half = plan.shape.half;
-    let pairs = half / 4;
+    let fused_r5 = S::f64s::LEN >= 8;
+    let nbands = if ODD_M == 3 {
+        3
+    } else if ODD_M == 5 && fused_r5 {
+        5
+    } else {
+        4
+    };
+    let pairs = half / nbands;
     let inv_neg_ptr = plan.norm_inv_neg.as_ptr();
     let inv_ptr = plan.inv_bases.as_ptr();
     let neg_ptr = plan.neg_bases.as_ptr();
@@ -1918,6 +2048,7 @@ unsafe fn inverse_and_normalize<S: Simd, const ODD_M: usize, const CHECK_ERR: bo
     let mut c1 = zero;
     let mut c2 = zero;
     let mut c3 = zero;
+    let mut c4 = zero;
     let mut err_re = zero;
     let mut err_im = zero;
 
@@ -1949,118 +2080,261 @@ unsafe fn inverse_and_normalize<S: Simd, const ODD_M: usize, const CHECK_ERR: bo
         }};
     }
 
+    macro_rules! bnd_step {
+        ($band:expr, $carry:expr, $idx:expr) => {{
+            let old = *out_ptr.add($idx);
+            let (w0, w1) = *plan.bnd_wide_off.get_unchecked($band);
+            let v0 = old.re + $carry;
+            let m = (v0 * load_f64s_off::<S>(inv_ptr, w0 as usize)).round_ties_even();
+            let d_re = m.mul_add(load_f64s_off::<S>(neg_ptr, w0 as usize), v0);
+            let v1 = old.im + m;
+            let next = (v1 * load_f64s_off::<S>(inv_ptr, w1 as usize)).round_ties_even();
+            let d_im = next.mul_add(load_f64s_off::<S>(neg_ptr, w1 as usize), v1);
+            *out_ptr.add($idx) = ComplexV { re: d_re, im: d_im };
+            next
+        }};
+    }
+
     unsafe {
-        if ODD_M == 1 && pow2_m >= 32 {
-            let q = pow2_m >> 2;
-            let tw_ptr: *const [(f64, f64); 3] = match pow2_m {
-                32 => {
-                    let row = std::slice::from_raw_parts_mut(sp, 32);
-                    fft8::<S, true>(simd, row.get_unchecked_mut(0..8));
-                    fft8::<S, true>(simd, row.get_unchecked_mut(8..16));
-                    fft8::<S, true>(simd, row.get_unchecked_mut(16..24));
-                    fft8::<S, true>(simd, row.get_unchecked_mut(24..32));
-                    plan.tw_r4_32.as_ptr()
+        if ODD_M == 1 {
+            if pow2_m >= 32 {
+                let q = pow2_m >> 2;
+                let tw_ptr: *const [(f64, f64); 3] = match pow2_m {
+                    32 => {
+                        let row = std::slice::from_raw_parts_mut(sp, 32);
+                        fft8::<S, true>(simd, row.get_unchecked_mut(0..8));
+                        fft8::<S, true>(simd, row.get_unchecked_mut(8..16));
+                        fft8::<S, true>(simd, row.get_unchecked_mut(16..24));
+                        fft8::<S, true>(simd, row.get_unchecked_mut(24..32));
+                        plan.tw_r4_32.as_ptr()
+                    }
+                    64 => {
+                        fft16::<S, true>(simd, &mut *(sp as *mut [ComplexV<S>; 16]));
+                        fft16::<S, true>(simd, &mut *(sp.add(16) as *mut [ComplexV<S>; 16]));
+                        fft16::<S, true>(simd, &mut *(sp.add(32) as *mut [ComplexV<S>; 16]));
+                        fft16::<S, true>(simd, &mut *(sp.add(48) as *mut [ComplexV<S>; 16]));
+                        plan.tw_r4_stages.get_unchecked(0).as_ptr()
+                    }
+                    128 => {
+                        let row = std::slice::from_raw_parts_mut(sp, 128);
+                        fft32::<S, true>(simd, row.get_unchecked_mut(0..32), &plan.tw_r4_32);
+                        fft32::<S, true>(simd, row.get_unchecked_mut(32..64), &plan.tw_r4_32);
+                        fft32::<S, true>(simd, row.get_unchecked_mut(64..96), &plan.tw_r4_32);
+                        fft32::<S, true>(simd, row.get_unchecked_mut(96..128), &plan.tw_r4_32);
+                        plan.tw_r4_stages.get_unchecked(0).as_ptr()
+                    }
+                    _ => {
+                        let row = std::slice::from_raw_parts_mut(sp, pow2_m);
+                        fft_pow2_rec::<S, true>(simd, row.get_unchecked_mut(0..q), 1, plan);
+                        fft_pow2_rec::<S, true>(simd, row.get_unchecked_mut(q..2 * q), 1, plan);
+                        fft_pow2_rec::<S, true>(simd, row.get_unchecked_mut(2 * q..3 * q), 1, plan);
+                        fft_pow2_rec::<S, true>(simd, row.get_unchecked_mut(3 * q..4 * q), 1, plan);
+                        plan.tw_r4_stages.get_unchecked(0).as_ptr()
+                    }
+                };
+                let sp1 = sp.add(q);
+                let sp2 = sp.add(2 * q);
+                let sp3 = sp.add(3 * q);
+                // pair = 0: twiddles are all (1.0, 0.0).
+                {
+                    let [y0, y1, y2, y3] = radix4::<S, true>(*sp, *sp1, *sp2, *sp3);
+                    norm_val!(0, 0, y0, c0, 0);
+                    norm_val!(1, 0, y1, c1, 2);
+                    norm_val!(2, 0, y2, c2, 4);
+                    norm_val!(3, 0, y3, c3, 6);
                 }
-                64 => {
-                    fft16::<S, true>(simd, &mut *(sp as *mut [ComplexV<S>; 16]));
-                    fft16::<S, true>(simd, &mut *(sp.add(16) as *mut [ComplexV<S>; 16]));
-                    fft16::<S, true>(simd, &mut *(sp.add(32) as *mut [ComplexV<S>; 16]));
-                    fft16::<S, true>(simd, &mut *(sp.add(48) as *mut [ComplexV<S>; 16]));
-                    plan.tw_r4_stages.get_unchecked(0).as_ptr()
-                }
-                128 => {
-                    let row = std::slice::from_raw_parts_mut(sp, 128);
-                    fft32::<S, true>(simd, row.get_unchecked_mut(0..32), &plan.tw_r4_32);
-                    fft32::<S, true>(simd, row.get_unchecked_mut(32..64), &plan.tw_r4_32);
-                    fft32::<S, true>(simd, row.get_unchecked_mut(64..96), &plan.tw_r4_32);
-                    fft32::<S, true>(simd, row.get_unchecked_mut(96..128), &plan.tw_r4_32);
-                    plan.tw_r4_stages.get_unchecked(0).as_ptr()
-                }
-                _ => {
-                    let row = std::slice::from_raw_parts_mut(sp, pow2_m);
-                    fft_pow2_rec::<S, true>(simd, row.get_unchecked_mut(0..q), 1, plan);
-                    fft_pow2_rec::<S, true>(simd, row.get_unchecked_mut(q..2 * q), 1, plan);
-                    fft_pow2_rec::<S, true>(simd, row.get_unchecked_mut(2 * q..3 * q), 1, plan);
-                    fft_pow2_rec::<S, true>(simd, row.get_unchecked_mut(3 * q..4 * q), 1, plan);
-                    plan.tw_r4_stages.get_unchecked(0).as_ptr()
-                }
-            };
-            let sp1 = sp.add(q);
-            let sp2 = sp.add(2 * q);
-            let sp3 = sp.add(3 * q);
-            for pair in 0..q {
-                let tw = *tw_ptr.add(pair);
-                let a0 = *sp.add(pair);
-                let a1 = (*sp1.add(pair)).mul_tw::<true>(simd, tw[0]);
-                let a2 = (*sp2.add(pair)).mul_tw::<true>(simd, tw[1]);
-                let a3 = (*sp3.add(pair)).mul_tw::<true>(simd, tw[2]);
-                let [y0, y1, y2, y3] = radix4::<S, true>(a0, a1, a2, a3);
-                let base_off = pair * 8;
-                norm_val!(0, pair, y0, c0, base_off);
-                norm_val!(1, pair, y1, c1, base_off + 2);
-                norm_val!(2, pair, y2, c2, base_off + 4);
-                norm_val!(3, pair, y3, c3, base_off + 6);
-            }
-        } else {
-            if pow2_m == 16 {
-                for r in 0..ODD_M {
-                    fft16::<S, true>(simd, &mut *(sp.add(r * 16) as *mut [ComplexV<S>; 16]));
-                }
-            } else if pow2_m == 32 {
-                for r in 0..ODD_M {
-                    let row = std::slice::from_raw_parts_mut(sp.add(r * 32), 32);
-                    fft32::<S, true>(simd, row, &plan.tw_r4_32);
+                for pair in 1..q {
+                    let tw = *tw_ptr.add(pair);
+                    let a0 = *sp.add(pair);
+                    let a1 = (*sp1.add(pair)).mul_tw::<true>(simd, tw[0]);
+                    let a2 = (*sp2.add(pair)).mul_tw::<true>(simd, tw[1]);
+                    let a3 = (*sp3.add(pair)).mul_tw::<true>(simd, tw[2]);
+                    let [y0, y1, y2, y3] = radix4::<S, true>(a0, a1, a2, a3);
+                    let base_off = pair * 8;
+                    norm_val!(0, pair, y0, c0, base_off);
+                    norm_val!(1, pair, y1, c1, base_off + 2);
+                    norm_val!(2, pair, y2, c2, base_off + 4);
+                    norm_val!(3, pair, y3, c3, base_off + 6);
                 }
             } else {
-                for r in 0..ODD_M {
-                    let row = std::slice::from_raw_parts_mut(sp.add(r * pow2_m), pow2_m);
-                    fft_pow2_rec::<S, true>(simd, row, 0, plan);
+                match pow2_m {
+                    4 => fft4::<S, true>(std::slice::from_raw_parts_mut(sp, 4)),
+                    8 => fft8::<S, true>(simd, std::slice::from_raw_parts_mut(sp, 8)),
+                    16 => fft16::<S, true>(simd, &mut *(sp as *mut [ComplexV<S>; 16])),
+                    _ => unreachable!("handled above"),
+                }
+                for pair in 0..pairs {
+                    let base_off = pair * 8;
+                    norm_val!(0, pair, *sp.add(pair), c0, base_off);
+                    norm_val!(1, pair, *sp.add(pairs + pair), c1, base_off + 2);
+                    norm_val!(2, pair, *sp.add(2 * pairs + pair), c2, base_off + 4);
+                    norm_val!(3, pair, *sp.add(3 * pairs + pair), c3, base_off + 6);
+                }
+            }
+        } else {
+            match pow2_m {
+                4 => {
+                    for r in 0..ODD_M {
+                        let row = std::slice::from_raw_parts_mut(sp.add(r * 4), 4);
+                        fft4::<S, true>(row);
+                    }
+                }
+                8 => {
+                    for r in 0..ODD_M {
+                        let row = std::slice::from_raw_parts_mut(sp.add(r * 8), 8);
+                        fft8::<S, true>(simd, row);
+                    }
+                }
+                16 => {
+                    for r in 0..ODD_M {
+                        fft16::<S, true>(simd, &mut *(sp.add(r * 16) as *mut [ComplexV<S>; 16]));
+                    }
+                }
+                32 => {
+                    for r in 0..ODD_M {
+                        let row = std::slice::from_raw_parts_mut(sp.add(r * 32), 32);
+                        fft32::<S, true>(simd, row, &plan.tw_r4_32);
+                    }
+                }
+                _ => {
+                    for r in 0..ODD_M {
+                        let row = std::slice::from_raw_parts_mut(sp.add(r * pow2_m), pow2_m);
+                        fft_pow2_rec::<S, true>(simd, row, 0, plan);
+                    }
                 }
             }
 
             if ODD_M == 3 {
                 let neg_half = S::f64s::splat(simd, -0.5);
                 let s3_2 = S::f64s::splat(simd, SQRT3_2);
-                for col in 0..pow2_m {
-                    let x0 = *sp.add(col);
-                    let x1 = *sp.add(pow2_m + col);
-                    let x2 = *sp.add(2 * pow2_m + col);
-                    let [y0, y1, y2] = radix3::<S, true>(x0, x1, x2, neg_half, s3_2);
-                    let base = col * 3;
-                    store_off(out_ptr, *plan.col_input_off.get_unchecked(base) as usize, y0);
-                    store_off(out_ptr, *plan.col_input_off.get_unchecked(base + 1) as usize, y1);
-                    store_off(out_ptr, *plan.col_input_off.get_unchecked(base + 2) as usize, y2);
+                let sp0 = sp;
+                let sp1 = sp.add(pow2_m);
+                let sp2 = sp.add(2 * pow2_m);
+                let trips = pow2_m / 3;
+
+                macro_rules! fused_r3 {
+                    ($col:expr, $pair:expr, $r0:literal, $r1:literal, $r2:literal) => {{
+                        let c = $col;
+                        let y = radix3::<S, true>(
+                            *sp0.add(c),
+                            *sp1.add(c),
+                            *sp2.add(c),
+                            neg_half,
+                            s3_2,
+                        );
+                        let p = $pair;
+                        let base_off = p * 6;
+                        norm_val!(0, p, y[$r0], c0, base_off);
+                        norm_val!(1, p, y[$r1], c1, base_off + 2);
+                        norm_val!(2, p, y[$r2], c2, base_off + 4);
+                    }};
+                }
+
+                if pow2_m % 3 == 1 {
+                    let col1 = (2 * pow2_m + 1) / 3;
+                    let col2 = pow2_m.div_ceil(3);
+                    for t in 0..trips {
+                        let p = 3 * t;
+                        fused_r3!(t, p, 0, 1, 2);
+                        fused_r3!(col1 + t, p + 1, 1, 2, 0);
+                        fused_r3!(col2 + t, p + 2, 2, 0, 1);
+                    }
+                    fused_r3!(trips, pow2_m - 1, 0, 1, 2);
+                } else {
+                    let col1 = (pow2_m + 1) / 3;
+                    let col2 = (2 * pow2_m).div_ceil(3);
+                    for t in 0..trips {
+                        let p = 3 * t;
+                        fused_r3!(t, p, 0, 1, 2);
+                        fused_r3!(col1 + t, p + 1, 2, 0, 1);
+                        fused_r3!(col2 + t, p + 2, 1, 2, 0);
+                    }
+                    fused_r3!(trips, pow2_m - 2, 0, 1, 2);
+                    fused_r3!(col1 + trips, pow2_m - 1, 2, 0, 1);
                 }
             } else if ODD_M == 5 {
-                for col in 0..pow2_m {
-                    let x: [ComplexV<S>; 5] =
-                        std::array::from_fn(|r| *sp.add(r * pow2_m + col));
-                    let y = radix5::<S, true>(simd, x);
-                    let base = col * 5;
-                    for (r, &val) in y.iter().enumerate() {
-                        store_off(out_ptr, *plan.col_input_off.get_unchecked(base + r) as usize, val);
+                let c1_5 = S::f64s::splat(simd, R5_C1);
+                let c2_5 = S::f64s::splat(simd, R5_C2);
+                let s1_5 = S::f64s::splat(simd, R5_S1);
+                let s2_5 = S::f64s::splat(simd, R5_S2);
+                let sp0 = sp;
+                let sp1 = sp.add(pow2_m);
+                let sp2 = sp.add(2 * pow2_m);
+                let sp3 = sp.add(3 * pow2_m);
+                let sp4 = sp.add(4 * pow2_m);
+                if fused_r5 {
+                    let inv_col5 = plan.inv_col5.as_ptr();
+                    for pair in 0..pow2_m {
+                        let (col_u32, q) = *inv_col5.add(pair);
+                        let col = col_u32 as usize;
+                        let [y0, y1, y2, y3, y4] = radix5::<S, true>(
+                            *sp0.add(col),
+                            *sp1.add(col),
+                            *sp2.add(col),
+                            *sp3.add(col),
+                            *sp4.add(col),
+                            c1_5,
+                            c2_5,
+                            s1_5,
+                            s2_5,
+                        );
+                        let (v0, v1, v2, v3, v4) = match q {
+                            0 => (y0, y1, y2, y3, y4),
+                            1 => (y4, y0, y1, y2, y3),
+                            2 => (y3, y4, y0, y1, y2),
+                            3 => (y2, y3, y4, y0, y1),
+                            _ => (y1, y2, y3, y4, y0),
+                        };
+                        let base_off = pair * 10;
+                        norm_val!(0, pair, v0, c0, base_off);
+                        norm_val!(1, pair, v1, c1, base_off + 2);
+                        norm_val!(2, pair, v2, c2, base_off + 4);
+                        norm_val!(3, pair, v3, c3, base_off + 6);
+                        norm_val!(4, pair, v4, c4, base_off + 8);
+                    }
+                } else {
+                    let offs = plan.col_input_off.as_ptr();
+                    for col in 0..pow2_m {
+                        let [y0, y1, y2, y3, y4] = radix5::<S, true>(
+                            *sp0.add(col),
+                            *sp1.add(col),
+                            *sp2.add(col),
+                            *sp3.add(col),
+                            *sp4.add(col),
+                            c1_5,
+                            c2_5,
+                            s1_5,
+                            s2_5,
+                        );
+                        let base = col * 5;
+                        store_off(out_ptr, *offs.add(base) as usize, y0);
+                        store_off(out_ptr, *offs.add(base + 1) as usize, y1);
+                        store_off(out_ptr, *offs.add(base + 2) as usize, y2);
+                        store_off(out_ptr, *offs.add(base + 3) as usize, y3);
+                        store_off(out_ptr, *offs.add(base + 4) as usize, y4);
+                    }
+                    let src_ptr = out_ptr as *const ComplexV<S>;
+                    for pair in 0..pairs {
+                        let base_off = pair * 8;
+                        norm_val!(0, pair, *src_ptr.add(pair), c0, base_off);
+                        norm_val!(1, pair, *src_ptr.add(pairs + pair), c1, base_off + 2);
+                        norm_val!(2, pair, *src_ptr.add(2 * pairs + pair), c2, base_off + 4);
+                        norm_val!(3, pair, *src_ptr.add(3 * pairs + pair), c3, base_off + 6);
                     }
                 }
-            } else if ODD_M != 1 {
-                unreachable!("unsupported ODD_M={ODD_M}");
-            }
-
-            let src_ptr = if ODD_M == 1 {
-                sp as *const ComplexV<S>
             } else {
-                out_ptr as *const ComplexV<S>
-            };
-            for pair in 0..pairs {
-                let base_off = pair * 8;
-                norm_val!(0, pair, *src_ptr.add(pair), c0, base_off);
-                norm_val!(1, pair, *src_ptr.add(pairs + pair), c1, base_off + 2);
-                norm_val!(2, pair, *src_ptr.add(2 * pairs + pair), c2, base_off + 4);
-                norm_val!(3, pair, *src_ptr.add(3 * pairs + pair), c3, base_off + 6);
+                unreachable!("unsupported ODD_M={ODD_M}");
             }
         }
     }
 
-    let carry_sum = (c0 + c1) + (c2 + c3);
+    let carry_sum = if nbands == 4 {
+        (c0 + c1) + (c2 + c3)
+    } else if nbands == 3 {
+        (c0 + c1) + c2
+    } else {
+        ((c0 + c1) + (c2 + c3)) + c4
+    };
     #[allow(clippy::eq_op)]
     let finite_mask = (carry_sum - carry_sum).simd_eq(zero);
     if CHECK_ERR {
@@ -2075,29 +2349,38 @@ unsafe fn inverse_and_normalize<S: Simd, const ODD_M: usize, const CHECK_ERR: bo
         return Err(f64::INFINITY);
     }
 
-    let bnd_step = |band: usize, carry: S::f64s, idx: usize| -> S::f64s {
-        unsafe {
-            let old = *out_ptr.add(idx);
-            let (w0, w1) = *plan.bnd_wide_off.get_unchecked(band);
-            let v0 = old.re + carry;
-            let m = (v0 * load_f64s_off::<S>(inv_ptr, w0 as usize)).round_ties_even();
-            let d_re = m.mul_add(load_f64s_off::<S>(neg_ptr, w0 as usize), v0);
-            let v1 = old.im + m;
-            let next = (v1 * load_f64s_off::<S>(inv_ptr, w1 as usize)).round_ties_even();
-            let d_im = next.mul_add(load_f64s_off::<S>(neg_ptr, w1 as usize), v1);
-            *out_ptr.add(idx) = ComplexV { re: d_re, im: d_im };
-            next
+    unsafe {
+        if nbands == 4 {
+            let r0 = bnd_step!(0, c0, pairs);
+            let r1 = bnd_step!(1, c1, 2 * pairs);
+            let r2 = bnd_step!(2, c2, 3 * pairs);
+            let r3 = bnd_step!(3, c3, 0);
+            let rem_abs = (r0.abs() + r1.abs()) + (r2.abs() + r3.abs());
+            if !rem_abs.simd_eq(zero).all_true() {
+                let buf = std::slice::from_raw_parts_mut(out_ptr, half);
+                return repair_bands_slow(simd, plan, buf, &[r0, r1, r2, r3]);
+            }
+        } else if nbands == 3 {
+            let r0 = bnd_step!(0, c0, pairs);
+            let r1 = bnd_step!(1, c1, 2 * pairs);
+            let r2 = bnd_step!(2, c2, 0);
+            let rem_abs = (r0.abs() + r1.abs()) + r2.abs();
+            if !rem_abs.simd_eq(zero).all_true() {
+                let buf = std::slice::from_raw_parts_mut(out_ptr, half);
+                return repair_bands_slow(simd, plan, buf, &[r0, r1, r2]);
+            }
+        } else {
+            let r0 = bnd_step!(0, c0, pairs);
+            let r1 = bnd_step!(1, c1, 2 * pairs);
+            let r2 = bnd_step!(2, c2, 3 * pairs);
+            let r3 = bnd_step!(3, c3, 4 * pairs);
+            let r4 = bnd_step!(4, c4, 0);
+            let rem_abs = ((r0.abs() + r1.abs()) + (r2.abs() + r3.abs())) + r4.abs();
+            if !rem_abs.simd_eq(zero).all_true() {
+                let buf = std::slice::from_raw_parts_mut(out_ptr, half);
+                return repair_bands_slow(simd, plan, buf, &[r0, r1, r2, r3, r4]);
+            }
         }
-    };
-    let r0 = bnd_step(0, c0, pairs);
-    let r1 = bnd_step(1, c1, 2 * pairs);
-    let r2 = bnd_step(2, c2, 3 * pairs);
-    let r3 = bnd_step(3, c3, 0);
-    let rem_abs = (r0.abs() + r1.abs()) + (r2.abs() + r3.abs());
-
-    if !rem_abs.simd_eq(zero).all_true() {
-        let buf = unsafe { std::slice::from_raw_parts_mut(out_ptr, half) };
-        return repair_bands_slow(simd, plan, buf, r0, r1, r2, r3);
     }
     Ok(())
 }
@@ -2544,21 +2827,24 @@ fn ed_dbl<S: Simd, const ODD_M: usize, const NEED_T: bool, const CHECK_ERR: bool
     unsafe {
         prepare_into::<S, ODD_M>(simd, plan, rx, tmp, s0);
         prepare_into::<S, ODD_M>(simd, plan, ry, tmp, s1);
-        combine_squares_and_xy(simd, plan, s0, s1, tmp, ry, rt);
+        // Write X*Y into `rx` (dead after `prepare_into(rx)`) so `rt` stays untouched when !NEED_T.
+        combine_squares_and_xy(simd, plan, s0, s1, tmp, ry, rx);
 
-        inverse_and_normalize::<S, ODD_M, CHECK_ERR>(simd, plan, sc1, tmp, rx, &mut mr)?;
-        prepare_into::<S, ODD_M>(simd, plan, rx, tmp, s2);
+        // In-place `prepare_into(dst, tmp, dst)` is safe because `forward_inline` consumes `dst`
+        // completely into `tmp` before the folding pass writes back to `dst`.
+        inverse_and_normalize::<S, ODD_M, CHECK_ERR>(simd, plan, sc1, tmp, s2, &mut mr)?;
+        prepare_into::<S, ODD_M>(simd, plan, s2, tmp, s2);
 
-        inverse_and_normalize::<S, ODD_M, CHECK_ERR>(simd, plan, sc1, ry, rx, &mut mr)?;
-        prepare_into::<S, ODD_M>(simd, plan, rx, tmp, s3);
+        inverse_and_normalize::<S, ODD_M, CHECK_ERR>(simd, plan, sc1, ry, s3, &mut mr)?;
+        prepare_into::<S, ODD_M>(simd, plan, s3, tmp, s3);
 
-        inverse_and_normalize::<S, ODD_M, CHECK_ERR>(simd, plan, sc2, rt, rx, &mut mr)?;
-        prepare_into::<S, ODD_M>(simd, plan, rx, tmp, s0);
+        inverse_and_normalize::<S, ODD_M, CHECK_ERR>(simd, plan, sc2, rx, s0, &mut mr)?;
+        prepare_into::<S, ODD_M>(simd, plan, s0, tmp, s0);
 
         forward::<S, ODD_M>(simd, plan, rz, tmp);
         spectral_square(simd, plan, tmp);
-        inverse_and_normalize::<S, ODD_M, CHECK_ERR>(simd, plan, sc2, tmp, rx, &mut mr)?;
-        prepare_into::<S, ODD_M>(simd, plan, rx, tmp, s1);
+        inverse_and_normalize::<S, ODD_M, CHECK_ERR>(simd, plan, sc2, tmp, s1, &mut mr)?;
+        prepare_into::<S, ODD_M>(simd, plan, s1, tmp, s1);
         sub_spectrum_in_place(s1, s2, half);
 
         prepared_product_into(simd, plan, s2, s3, tmp);
@@ -2606,18 +2892,18 @@ fn ed_madd<S: Simd, const ODD_M: usize, const IS_NEG: bool>(
         prepare_into::<S, ODD_M>(simd, plan, ry, tmp, s1);
         combine_madd_eh::<S, IS_NEG>(simd, plan, s0, s1, entry_p, tmp, ry);
 
-        inverse_and_normalize::<S, ODD_M, true>(simd, plan, sc1, tmp, rx, &mut mr)?;
-        prepare_into::<S, ODD_M>(simd, plan, rx, tmp, s0);
+        inverse_and_normalize::<S, ODD_M, true>(simd, plan, sc1, tmp, s0, &mut mr)?;
+        prepare_into::<S, ODD_M>(simd, plan, s0, tmp, s0);
 
-        inverse_and_normalize::<S, ODD_M, true>(simd, plan, sc1, ry, rx, &mut mr)?;
-        prepare_into::<S, ODD_M>(simd, plan, rx, tmp, s1);
+        inverse_and_normalize::<S, ODD_M, true>(simd, plan, sc1, ry, s1, &mut mr)?;
+        prepare_into::<S, ODD_M>(simd, plan, s1, tmp, s1);
 
         forward::<S, ODD_M>(simd, plan, rt, tmp);
         spectral_mul_prepared(simd, plan, tmp, entry_c);
-        inverse_and_normalize::<S, ODD_M, true>(simd, plan, sc1, tmp, rx, &mut mr)?;
+        inverse_and_normalize::<S, ODD_M, true>(simd, plan, sc1, tmp, s3, &mut mr)?;
 
         prepare_into::<S, ODD_M>(simd, plan, rz, tmp, s2);
-        prepare_into::<S, ODD_M>(simd, plan, rx, tmp, s3);
+        prepare_into::<S, ODD_M>(simd, plan, s3, tmp, s3);
         butterfly_spectra::<S, IS_NEG>(s2, s3, half);
 
         prepared_product_into(simd, plan, s1, s3, tmp);
@@ -3955,7 +4241,11 @@ mod tests {
         }
     }
 
-    fn test_carry_repair_with_simd<S: Simd>(simd: S, p: usize, shape: SimdDwtShape) {
+    fn test_carry_repair_with_simd_odd<S: Simd, const ODD_M: usize>(
+        simd: S,
+        p: usize,
+        shape: SimdDwtShape,
+    ) {
         let m = (Integer::from(1) << (p as u32)) - 1;
         let lanes = S::f64s::LEN;
         let dwt = DwtPlan::new(simd, p, shape);
@@ -3978,10 +4268,10 @@ mod tests {
         let mut sb = AlignedBuf::new_filled(shape.half, z);
         let mut max_err = S::f64s::splat(simd, 0.0);
         unsafe {
-            prepare_into::<S, 3>(simd, &dwt, ra.as_ptr(), tmp.as_mut_ptr(), sa.as_mut_ptr());
-            prepare_into::<S, 3>(simd, &dwt, rb.as_ptr(), tmp.as_mut_ptr(), sb.as_mut_ptr());
+            prepare_into::<S, ODD_M>(simd, &dwt, ra.as_ptr(), tmp.as_mut_ptr(), sa.as_mut_ptr());
+            prepare_into::<S, ODD_M>(simd, &dwt, rb.as_ptr(), tmp.as_mut_ptr(), sb.as_mut_ptr());
             prepared_product_into(simd, &dwt, sa.as_ptr(), sb.as_ptr(), tmp.as_mut_ptr());
-            inverse_and_normalize::<S, 3, true>(
+            inverse_and_normalize::<S, ODD_M, true>(
                 simd,
                 &dwt,
                 dwt.norm_scales.as_ptr(),
@@ -3994,16 +4284,22 @@ mod tests {
         let got = dwt.export(&out, &m);
         for l in 0..lanes {
             let exp = mod_pos(&Integer::from(&a_vals[l] * &b_vals[l]), &m);
-            assert_eq!(got[l], exp, "carry repair mismatch lane {l}");
+            assert_eq!(got[l], exp, "carry repair mismatch p={p} odd_m={ODD_M} lane {l}");
         }
     }
 
     #[test]
     fn boundary_carry_repair_matches_exact_arithmetic() {
         let level = Level::new();
-        let p = 1619_usize;
-        let shape = select_simd_dwt_shape(p as u64, 0.0, 0).unwrap();
-        dispatch!(level, simd => test_carry_repair_with_simd(simd, p, shape));
+        for &p in &[1279_usize, 1619, 1907] {
+            let shape = select_simd_dwt_shape(p as u64, 0.0, 0).unwrap();
+            match shape.odd_m {
+                1 => dispatch!(level, simd => test_carry_repair_with_simd_odd::<_, 1>(simd, p, shape)),
+                3 => dispatch!(level, simd => test_carry_repair_with_simd_odd::<_, 3>(simd, p, shape)),
+                5 => dispatch!(level, simd => test_carry_repair_with_simd_odd::<_, 5>(simd, p, shape)),
+                m => panic!("unsupported odd_m={m}"),
+            }
+        }
     }
 
     #[test]

@@ -28,12 +28,18 @@ pub struct Stage1Plan {
 }
 
 /// Selects the cache-aware optimal window size `w in 4..=10` for `E_{16,Mers}` Un-Twisted Edwards
-/// precomputation table size `3 * 2^{w-2} * slot_bytes` fitting cleanly inside shared L3 per worker.
+/// precomputation table size `3 * 2^{w-2} * slot_bytes`.
+///
+/// Reserves each worker's `ExecState` + `DwtPlan` working set inside its share of L3 so
+/// multi-worker / 8-lane AVX-512 runs do not spill `TableArena` into DRAM, and uses exact
+/// `13`-FFT mixed-addition cost (`14` FFTs per doubling).
 #[must_use]
 pub fn choose_optimal_w(nbits: usize, slot_bytes: u64, l3_bytes: u64, concurrent_workers: usize) -> usize {
     let conc = concurrent_workers.max(1) as u64;
     let eff_l3 = if l3_bytes > 0 { l3_bytes } else { 16 * 1024 * 1024 } / conc;
-    let max_table_bytes = (eff_l3 * 9 / 10).clamp(1024 * 1024, 64 * 1024 * 1024);
+    let work_reserve = slot_bytes.saturating_mul(12).saturating_add(128 * 1024);
+    let avail_l3 = eff_l3.saturating_sub(work_reserve);
+    let max_table_bytes = (avail_l3 * 85 / 100).clamp(1024 * 1024, 64 * 1024 * 1024);
 
     let mut best_w = 4_usize;
     let mut best_ffts = f64::INFINITY;
@@ -43,7 +49,7 @@ pub fn choose_optimal_w(nbits: usize, slot_bytes: u64, l3_bytes: u64, concurrent
         if cand_w > 4 && bytes > max_table_bytes {
             break;
         }
-        let est = 25.0 * (npts as f64) + (nbits as f64) * (14.0 + 14.0 / ((cand_w + 1) as f64));
+        let est = 25.0 * (npts as f64) + (nbits as f64) * (14.0 + 13.0 / ((cand_w + 1) as f64));
         if est < best_ffts {
             best_ffts = est;
             best_w = cand_w;
