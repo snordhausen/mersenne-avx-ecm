@@ -3670,7 +3670,7 @@ pub fn run_stage1_edwards_wnaf_simd_batch(
             for slot in &mut outcomes {
                 if slot.is_none() {
                     *slot = Some(SimdCurveOutcome::Fallback(format!(
-                        "{fft_desc} roundoff threshold reached at op {op_i} ({step}, {err:.4}); retrying with wider FFT"
+                        "{fft_desc} roundoff threshold reached at op {op_i} ({step}, {err:.4}); giving up on this curve"
                     )));
                 }
             }
