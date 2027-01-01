@@ -60,9 +60,9 @@ mod tests {
         assert_eq!(lp, 19);
     }
 
-    fn m67_test_config() -> CliConfig {
+    fn test_config(p: u64) -> CliConfig {
         CliConfig {
-            target: TargetSpec::from_mersenne(67, Vec::new()),
+            target: TargetSpec::from_mersenne(p, Vec::new()),
             curve_model: 16,
             b1: 500,
             b2_min: 0,
@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn m67_e16_checkpoint_roundtrip() {
-        let mut cfg = m67_test_config();
+        let mut cfg = test_config(67);
         let tmp_s1 = std::env::temp_dir().join(format!("mecm_test_{}.s1", std::process::id()));
         cfg.save_path = Some(tmp_s1.to_string_lossy().into_owned());
         let s1 = run_ecm_pipeline(&cfg).expect("stage1 save");
@@ -111,22 +111,78 @@ mod tests {
         let _ = std::fs::remove_file(&save2);
     }
 
-    #[test]
-    fn m67_e16_factor_discovery() {
-        // Full known-factor discovery on M67 (SIMD Stage 1 + EDS-BGS Stage 2)
-        let mut cfg = m67_test_config();
+    struct FactorCase {
+        p: u64,
+        expected_factor: &'static str,
+    }
+
+    const FACTOR_CASES: &[FactorCase] = &[
+        FactorCase {
+            p: 67,
+            expected_factor: "193707721",
+        },
+        FactorCase {
+            p: 331,
+            expected_factor: "16937389168607",
+        },
+        FactorCase {
+            p: 829,
+            expected_factor: "72953",
+        },
+        FactorCase {
+            p: 1327,
+            expected_factor: "2730967",
+        },
+        FactorCase {
+            p: 2011,
+            expected_factor: "2171881",
+        },
+        FactorCase {
+            p: 2017,
+            expected_factor: "9338711",
+        },
+        FactorCase {
+            p: 2617,
+            expected_factor: "173822019313",
+        },
+    ];
+
+    fn assert_factor_discovered(case: &FactorCase) {
+        // Full known-factor discovery on Mersenne numbers (SIMD Stage 1 + EDS-BGS Stage 2)
+        let mut cfg = test_config(case.p);
         cfg.stage1_only = false;
         cfg.curves = 4;
         cfg.workers = 2;
-        let res = run_ecm_pipeline(&cfg).expect("m67 ecm");
-        let fac = res.found_factor.expect("M67 factor expected");
-        assert_eq!(fac, "193707721", "unexpected factor {fac}");
+        let res = run_ecm_pipeline(&cfg).unwrap_or_else(|e| {
+            panic!(
+                "factor discovery failed for M{} with expected factor {}: {e}",
+                case.p, case.expected_factor
+            )
+        });
+        let fac = res.found_factor.unwrap_or_else(|| {
+            panic!(
+                "no factor discovered for M{}; expected factor {}",
+                case.p, case.expected_factor
+            )
+        });
+        assert_eq!(
+            fac, case.expected_factor,
+            "unexpected factor for M{}: expected {}, got {fac}",
+            case.p, case.expected_factor
+        );
+    }
+
+    #[test]
+    fn factor_discovery() {
+        for case in FACTOR_CASES {
+            assert_factor_discovered(case);
+        }
     }
 
     #[test]
     fn m67_e1_stage1_batch() {
         // Verify E_1 (--e1) batch pipeline runs cleanly (E_1 as curve 0, Preset #1 as curve 1, E_gen as curve 2)
-        let mut cfg = m67_test_config();
+        let mut cfg = test_config(67);
         cfg.curve_model = 1;
         cfg.curves = 3;
         cfg.all_curves = true;
@@ -143,7 +199,7 @@ mod tests {
     #[test]
     fn m67_known_factor_stage2_cofactor() {
         // Regression test: `--known` factor divides out cleanly and EDS-BGS completes Stage 2 on cofactor.
-        let mut cfg = m67_test_config();
+        let mut cfg = test_config(67);
         cfg.target = TargetSpec::from_mersenne(67, vec![Integer::from(193_707_721_u64)]);
         cfg.stage1_only = false;
         cfg.curves = 2;
