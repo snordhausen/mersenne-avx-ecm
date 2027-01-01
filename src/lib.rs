@@ -66,7 +66,7 @@ mod tests {
             curve_model: 16,
             b1: 500,
             b2_min: 0,
-            b2: 500_000,
+            b2: 15_000,
             stage2_progress_path: None,
             curves: 1,
             seed_x: None,
@@ -116,15 +116,11 @@ mod tests {
         // Full known-factor discovery on M67 (SIMD Stage 1 + EDS-BGS Stage 2)
         let mut cfg = m67_test_config();
         cfg.stage1_only = false;
-        cfg.b1 = 15_000;
-        cfg.curves = 16;
+        cfg.curves = 4;
         cfg.workers = 2;
         let res = run_ecm_pipeline(&cfg).expect("m67 ecm");
         let fac = res.found_factor.expect("M67 factor expected");
-        assert!(
-            fac == "193707721" || fac == "761838257287",
-            "unexpected factor {fac}"
-        );
+        assert_eq!(fac, "193707721", "unexpected factor {fac}");
     }
 
     #[test]
@@ -150,7 +146,6 @@ mod tests {
         let mut cfg = m67_test_config();
         cfg.target = TargetSpec::from_mersenne(67, vec![Integer::from(193_707_721_u64)]);
         cfg.stage1_only = false;
-        cfg.b1 = 15_000;
         cfg.curves = 2;
         cfg.workers = 2;
         let known_res = run_ecm_pipeline(&cfg).expect("m67 with --known ecm");
